@@ -3,11 +3,9 @@
   import { COLOR_MODE, PRESSURE_CONTROL } from './uiConstants';
   import { copyPngToClipboard, downloadCanvas } from './canvasExport';
   import { createPressureProcessor, readPointerSample, clearPointerSample, EMPTY_POINTER_INFO } from './pressurePipeline';
+  import { createPointerTracker, positionsIn } from './pointerPolicy';
 
   const CANVAS_BG = '#f5f5f0';
-  // PointerEvent.buttons: the tip is bit 0, the eraser end is bit 5.
-  const TIP_BUTTON_BIT = 1;
-  const ERASER_BUTTON_BIT = 32;
   const STROKE_PALETTE = [
     '#e6194b', '#3cb44b', '#4363d8', '#f58231', '#911eb4',
     '#42d4f4', '#f032e6', '#bfef45', '#fabed4', '#469990',
@@ -26,6 +24,9 @@
   export let pressureControls = PRESSURE_CONTROL.SIZE;
 
   const processor = createPressureProcessor();
+  // Contact, ownership and coalesced samples: the same policy as the pressure response
+  // view (pointerPolicy.js), so both views run the same experiment.
+  const tracker = createPointerTracker();
 
   let drawPanelEl;
   let processedCanvasEl;
@@ -40,16 +41,10 @@
   const appliedBacking = new WeakMap();
   let isDrawing = false;
   let lastPos = null;
-  // Which pointer the stroke belongs to, and the canvas it started on, or null when
-  // nothing is being drawn. A tablet reports a palm resting on the glass as a second
-  // contact, and without an owner that contact is written straight into the same
-  // stroke -- a streak across the canvas to wherever the hand landed, and the stroke
-  // ending when the hand lifts.
+  // The canvas the stroke started on. While a stroke runs, its positions belong to that
+  // canvas even if capture delivers the events through the other one.
   let activePointerId = null;
   let activeCanvas = null;
-  // The last pressures actually drawn with, for the closing segment. A release reports
-  // no pressure at all, and ending the stroke at zero would put a hairline on it.
-  let lastPressures = null;
   let drawZeroPressure = false;
   let strokeColor = '#1a1a2e';
   let lastColorIndex = -1;
@@ -67,40 +62,6 @@
     strokeColor = STROKE_PALETTE[index];
   }
 
-  // Whether the pen, mouse or finger is actually touching.
-  //
-  // Not the same question as "did a pointerdown arrive". A pen's barrel button sends
-  // one while the tip is still in the air, and holding that button while lifting the
-  // tip sends no pointerup -- so a stroke would begin on a button press and carry on
-  // after the pen had left the tablet. Contact is the tip, or the eraser end.
-  function isContact(pointerEvent) {
-    return (pointerEvent.buttons & (TIP_BUTTON_BIT | ERASER_BUTTON_BIT)) !== 0;
-  }
-
-  // Whether an event concerns the stroke in progress. Anything is welcome when none is
-  // running -- that is hovering, and the readouts should follow it.
-  function ownsStroke(pointerEvent) {
-    return activePointerId === null || pointerEvent.pointerId === activePointerId;
-  }
-
-  // Every position the pen reported since the last frame, rather than the single one
-  // the event carries.
-  //
-  // A pointermove is delivered about once per screen refresh however fast the tablet
-  // reports, and the rest of the readings are inside it waiting to be asked for. On a
-  // 200Hz tablet at 60Hz that is two readings in three thrown away -- readings this
-  // app exists to show the treatment of, and which the smoothing filter needs if its
-  // window is to mean what it says.
-  //
-  // An untrusted event has an empty list by definition, so anything dispatched from
-  // script falls back to the event itself.
-  function positionsIn(pointerEvent) {
-    if (typeof pointerEvent.getCoalescedEvents !== 'function') return [pointerEvent];
-
-    const merged = pointerEvent.getCoalescedEvents();
-    return merged.length > 0 ? merged : [pointerEvent];
-  }
-
   // Forget the stroke in progress. Called wherever one can end, which is more places
   // than a pointerup: a release, the pointer leaving, a cancellation, and Clear.
   function resetStroke() {
@@ -111,7 +72,6 @@
     lastPos = null;
     activePointerId = null;
     activeCanvas = null;
-    lastPressures = null;
   }
 
   function pointerToCanvasPos(pointerEvent, canvasEl) {
@@ -206,6 +166,7 @@
   // pixels left the last position behind, so carrying on drawing struck a line across
   // the cleared canvas from wherever the pen had been.
   function clearDrawCanvases() {
+    tracker.reset();
     resetStroke();
 
     for (const [ctx, canvasEl] of [[processedCtx, processedCanvasEl], [rawCtx, rawCanvasEl]]) {
@@ -248,85 +209,58 @@
     drawSegment(rawCtx, lastPos, currentPos, rSize, rOpacity);
 
     lastPos = currentPos;
-    lastPressures = { output: outputPressure, raw: rawPressure };
   }
 
-  function handlePointerDown(event, sourceCanvas) {
-    // A contact arriving while another is already drawing is a palm, a second finger,
-    // or the pen touching the other canvas. The stroke keeps the pointer it started
-    // with.
-    if (!ownsStroke(event)) return;
-
-    const sample = readPointerSample(processor, event, params);
+  function showSample(sample) {
     ({ liveRawPressure, livePressure, liveOutputPressure, info } = sample);
+  }
 
-    // A barrel button in mid-air also sends a pointerdown. Only contact draws.
-    if (!isContact(event)) return;
-
+  function beginStroke(position, canvasEl, sample) {
     resetStroke();
     pickStrokeColor();
     isDrawing = true;
-    activePointerId = event.pointerId;
-    activeCanvas = sourceCanvas;
-    lastPos = pointerToCanvasPos(event, sourceCanvas);
+    activePointerId = position.pointerId;
+    activeCanvas = canvasEl;
+    lastPos = pointerToCanvasPos(position, canvasEl);
 
-    if (sourceCanvas?.setPointerCapture) {
-      try {
-        sourceCanvas.setPointerCapture(event.pointerId);
-      } catch {
-        // No capture available. The stroke still works; it just ends at the edge.
-      }
+    try {
+      canvasEl.setPointerCapture(position.pointerId);
+    } catch {
+      // No capture available (a script-made event). The stroke still works; it just
+      // ends at the edge.
     }
 
-    // Mark the point of contact, so that a tap leaves something behind. Without it a
-    // press and release with no movement drew nothing at all, on either canvas, and
-    // tapping is the first thing anyone does to check a pen works.
+    // Mark the point of contact, so that a tap leaves something behind.
     paintTo(lastPos, sample.processed.outputPressure, sample.liveRawPressure);
   }
 
-  function handlePointerMove(event, sourceCanvas) {
-    if (!ownsStroke(event)) return;
-
-    // Contact can end without a pointerup: lifting the tip while the barrel button is
-    // still held sends a move with the button bit and no contact bit.
-    if (isDrawing && !isContact(event)) {
-      stopDrawing(event);
-      return;
-    }
-
-    // While a stroke is running the positions belong to the canvas it started on, even
-    // if capture is delivering the events from somewhere else.
+  // Each sample of a pointerdown or pointermove, in order: contact can begin, end and
+  // begin again within one batch of coalesced samples.
+  function handleSamples(event, sourceCanvas, isDown) {
+    if (!tracker.accepts(event)) return;
     const canvasEl = activeCanvas ?? sourceCanvas;
 
     for (const position of positionsIn(event)) {
+      const action = tracker.sample(position, isDown);
+      if (action === 'ignore') continue;
       const sample = readPointerSample(processor, position, params);
-      ({ liveRawPressure, livePressure, liveOutputPressure, info } = sample);
+      showSample(sample);
 
-      if (!isDrawing) continue;
-
-      paintTo(pointerToCanvasPos(position, canvasEl), sample.processed.outputPressure, sample.liveRawPressure);
+      if (action === 'start') beginStroke(position, canvasEl, sample);
+      else if (action === 'draw') paintTo(pointerToCanvasPos(position, canvasEl), sample.processed.outputPressure, sample.liveRawPressure);
+      else if (action === 'end') resetStroke();
     }
   }
 
-  function stopDrawing(event) {
-    if (event && !ownsStroke(event)) return;
-
-    // Finish at the position the pen was actually lifted from. The release was being
-    // discarded, so the ink stopped at the last move -- short of where the pen left,
-    // by however far it travelled in the last frame.
-    //
-    // At the pressures of the last reading that had any, because a released pointer
-    // reports none: drawn at zero the closing segment would be a hairline on the end
-    // of the stroke rather than a finish to it.
-    if (isDrawing && event && lastPos && lastPressures && activeCanvas) {
-      paintTo(pointerToCanvasPos(event, activeCanvas), lastPressures.output, lastPressures.raw);
-    }
-
-    resetStroke();
-    ({ liveRawPressure, livePressure, liveOutputPressure, info } =
-      clearPointerSample(processor));
+  // Release, cancel, lost capture and leave all end the stroke the same way: at its last
+  // contact sample, with nothing drawn to where the ending event says the pointer is. A
+  // pen release reports pressure 0, so its position is not a point the pen drew at; a
+  // cancel or a lost capture can report anywhere. The ink already drawn stays.
+  function handleEnd(event, kind) {
+    const { ended, clearReadout } = tracker.finish(event, kind);
+    if (ended) resetStroke();
+    if (clearReadout) showSample(clearPointerSample(processor));
   }
-
   function copyCanvas(canvasEl) {
     copyPngToClipboard(canvasEl);
   }
@@ -410,11 +344,12 @@
     <canvas
       class="draw-canvas"
       bind:this={processedCanvasEl}
-      on:pointerdown={(e) => handlePointerDown(e, processedCanvasEl)}
-      on:pointermove={(e) => handlePointerMove(e, processedCanvasEl)}
-      on:pointerup={stopDrawing}
-      on:pointercancel={stopDrawing}
-      on:pointerleave={stopDrawing}
+      on:pointerdown={(e) => handleSamples(e, processedCanvasEl, true)}
+      on:pointermove={(e) => handleSamples(e, processedCanvasEl, false)}
+      on:pointerup={(e) => handleEnd(e, 'up')}
+      on:pointercancel={(e) => handleEnd(e, 'cancel')}
+      on:lostpointercapture={(e) => handleEnd(e, 'capture')}
+      on:pointerleave={(e) => handleEnd(e, 'leave')}
     ></canvas>
 
     <div class="split-canvas-divider"></div>
@@ -429,11 +364,12 @@
     <canvas
       class="draw-canvas"
       bind:this={rawCanvasEl}
-      on:pointerdown={(e) => handlePointerDown(e, rawCanvasEl)}
-      on:pointermove={(e) => handlePointerMove(e, rawCanvasEl)}
-      on:pointerup={stopDrawing}
-      on:pointercancel={stopDrawing}
-      on:pointerleave={stopDrawing}
+      on:pointerdown={(e) => handleSamples(e, rawCanvasEl, true)}
+      on:pointermove={(e) => handleSamples(e, rawCanvasEl, false)}
+      on:pointerup={(e) => handleEnd(e, 'up')}
+      on:pointercancel={(e) => handleEnd(e, 'cancel')}
+      on:lostpointercapture={(e) => handleEnd(e, 'capture')}
+      on:pointerleave={(e) => handleEnd(e, 'leave')}
     ></canvas>
   </div>
 </div>
