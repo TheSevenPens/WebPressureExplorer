@@ -22,7 +22,7 @@
   Pressure controls:
   <select class="toolbar-select" value={pressureControls} on:change={(e) => onPressureControlsChange(e.currentTarget.value)}>
     <option value={PRESSURE_CONTROL.SIZE}>Size</option>
-    <option value={PRESSURE_CONTROL.OPACITY}>Opacity</option>
+    <option value={PRESSURE_CONTROL.OPACITY} title="Each segment is drawn at the pressure's opacity, and segments overlap, so opacity builds up: pressure 0.5 looks darker than 50%, and denser or slower strokes look darker. Compare curves by the pressure numbers, not by how dark the stroke is.">Opacity (builds up)</option>
   </select>
 </span>
 <span class="info-item brush-size-control">

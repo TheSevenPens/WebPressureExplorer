@@ -213,7 +213,8 @@ active view produces these, since the hidden one receives no events.
 
 A `pointermove` is delivered about once per screen refresh however fast the tablet
 reports, with the readings it merged available from `getCoalescedEvents()`.
-DrawingCanvas walks that batch and runs every sample through the pipeline, so on a
+Both views walk that batch and run every sample through the pipeline, through the
+same pointer policy (`pointerPolicy.js`), so they run the same experiment; so on a
 200Hz tablet at 60Hz the smoothing filter sees around 200 readings a second rather
 than 60 -- which is what makes its window mean what it says. The readouts and the
 live indicators show the last sample of the batch, being the most recent.
@@ -307,19 +308,36 @@ Pointer coordinates are used as delivered by the event; there is no position smo
 
 ### What counts as drawing
 
-A stroke belongs to the pointer that started it and to the canvas it started on: a
-second contact -- a palm, another finger, the pen touching the other canvas -- is
-ignored until that stroke ends, and cannot end it either. Contact is the tip or the
-eraser end (`buttons` bits 0 and 5), not merely the arrival of a `pointerdown`, since a
-barrel button in mid-air sends one of those too and holding it while lifting the tip
-sends no `pointerup`. A stroke ends on a release, a cancellation, the pointer leaving,
-losing contact, or Clear -- which drops the stroke as well as the pixels, so carrying
-on afterwards does not strike a line across from wherever the pen had been.
+Both views use one pointer policy, `pointerPolicy.js`, with unit tests.
 
-Contact and release both mark the canvas: pressing and lifting without moving leaves a
-dot, and the closing segment runs to the position the pen was actually lifted from. A
-release reports no pressure, so that last segment is drawn at the last pressure that
-had one.
+One pointer owns a view while it is in contact, and a stroke belongs to the canvas it
+started on. A second contact -- a palm, another finger, the pen touching the other
+canvas -- is ignored until that stroke ends: it cannot draw into it, end it, or reset
+its readings.
+
+Contact is decided for every sample, not by the arrival of a `pointerdown`: the tip
+or eraser bit (`buttons` bits 0 and 5), or, for a pen only, pressure above 0. A Wacom
+pen in Chromium touching with the barrel switch held reports `buttons` 2 and real
+pressure, with no tip bit. A mouse is left out of the pressure rule, since it reports
+0.5 for any button. Strokes start, end and restart on moves: a barrel switch pressed
+in the air and then touching, or lifting the tip with it held and touching again,
+sends no `pointerdown`. A move starts a stroke only for a pen last seen hovering over
+the view, so a pointer that arrives already in contact (a mouse dragged in) does not.
+
+A stroke ends at its last contact sample: on losing contact, a release, a
+cancellation, a lost pointer capture, the pointer leaving, or Clear. Nothing is drawn
+to the position the ending event reports: a pen release reports pressure 0, so its
+position is not a point the pen drew at, and a cancellation can report anywhere. The
+ink already drawn stays. Clear drops the stroke as well as the pixels, so carrying on
+afterwards does not draw. Pressing and lifting without moving leaves a dot.
+
+### Opacity builds up
+
+When pressure controls opacity, each segment is drawn at that opacity, and segments
+overlap where they join. So a pressure of 0.5 does not give a stroke of 50% opacity:
+two overlapping segments at 0.5 give 0.75, and denser or slower strokes look darker.
+The toolbar labels this "Opacity (builds up)". Compare pressure curves by the numbers
+in the readouts and charts, not by how dark a stroke looks.
 
 ## Pressure response data schema
 
